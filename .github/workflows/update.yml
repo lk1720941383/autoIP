@@ -1,69 +1,146 @@
-name: Update Subscriptions
-
+name: Xray country connection check
 on:
-  workflow_dispatch:  # 仅保留手动触发按钮
-
+  workflow_dispatch:
+  push:
+    branches: [codex/xray-country-check-20261201]
+permissions:
+  contents: read
 jobs:
-  build:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
-    permissions:
-      contents: write
-
+    timeout-minutes: 12
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
         with:
-          python-version: '3.11'
-          cache: 'pip'
-          cache-dependency-path: scripts/requirements.txt
-
-      - name: Install Dependencies
+          persist-credentials: false
+      - name: Set up Xray 26.11.9
         run: |
-          pip install -r scripts/requirements.txt
-
-      - name: Run Real-Prober and Classifier (sing-box v1.14 全协议)
+          python3 -m pip install -r scripts/requirements.txt
+          curl -fsSL --retry 2 https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip -o /tmp/xray-country.zip
+          unzip -q /tmp/xray-country.zip -d diagnostic-core
+          chmod +x diagnostic-core/xray
+          diagnostic-core/xray version
+      - name: Test published links individually
         run: |
-          python scripts/main_v2.py
-        env:
-          # 便于 ip-api 等识别限速; GitHub runner 出口为美国 Azure
-          PYTHONUNBUFFERED: '1'
-
-      - name: Upload test artifacts (调试用, 7天保留)
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: run-report
-          path: |
-            output/e2e_test_report.json
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Commit and Push Results
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A output/ README.md
-          if git diff --staged --quiet; then
-            echo "没有节点变动与内容更新。"
-          else
-            git commit -m "Auto Update: $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
-            git push
-          fi
-
-      - name: Purge jsDelivr CDN (post-push)
-        if: success()
-        run: |
-          REPO="${GITHUB_REPOSITORY}"
-          p() { curl -s -o /dev/null "https://purge.jsdelivr.net/gh/${REPO}@main/$1" || true; }
-          p README.md
-          for f in v2ray.txt clash.yaml singbox.json residential.txt residential-clash.yaml residential-singbox.json; do
-            p "output/$f"
-          done
-          find output/residential-by-country output/by-country -type f 2>/dev/null | while read -r f; do
-            p "$f"; sleep 0.2
-          done
-          echo "[+] jsDelivr CDN purge done (after push)"
+          python3 - <<'PY'
+          import base64, collections, concurrent.futures, json, pathlib, socket, subprocess, sys, tempfile, time
+          sys.path.insert(0, 'scripts')
+          from main_v2 import parse_node_uri
+          
+          URL = 'https://www.google.com/generate_204'
+          XRAY = str(pathlib.Path('diagnostic-core/xray').resolve())
+          
+          def convert(node):
+              p = node['type']
+              server = {'address': node['server'].strip('[]'), 'port': node['server_port']}
+              if p == 'shadowsocks':
+                  p = 'shadowsocks'
+                  settings = {'servers': [dict(server, method=node['method'], password=node['password'])]}
+              else:
+                  user = {'id': node['uuid']}
+                  if p == 'vless':
+                      user.update(encryption='none')
+                      if node.get('flow'):
+                          user['flow'] = node['flow']
+                  else:
+                      user.update(alterId=node.get('alter_id', 0), security=node.get('security', 'auto'))
+                  settings = {'vnext': [dict(server, users=[user])]}
+              t = node.get('transport') or {}
+              net = t.get('type', 'raw')
+              stream = {'network': net}
+              if net == 'ws':
+                  path = t.get('path', '/')
+                  if t.get('max_early_data') and '?ed=' not in path:
+                      path += '?ed=' + str(t['max_early_data'])
+                  stream['wsSettings'] = {'path': path, 'headers': t.get('headers', {})}
+              elif net == 'grpc':
+                  stream['grpcSettings'] = {'serviceName': t.get('service_name', '')}
+              elif net == 'httpupgrade':
+                  stream['httpupgradeSettings'] = {'path': t.get('path', '/'), 'host': t.get('host', '')}
+              elif net not in ('raw', 'tcp'):
+                  raise NotImplementedError(net)
+              tls = node.get('tls') or {}
+              if tls.get('reality'):
+                  r = tls['reality']
+                  stream['security'] = 'reality'
+                  stream['realitySettings'] = {'serverName': tls.get('server_name') or server['address'], 'password': r['public_key'], 'shortId': r.get('short_id', ''), 'fingerprint': (tls.get('utls') or {}).get('fingerprint', 'chrome')}
+              elif tls.get('enabled'):
+                  stream['security'] = 'tls'
+                  stream['tlsSettings'] = {'serverName': tls.get('server_name') or server['address']}
+                  if tls.get('alpn'):
+                      stream['tlsSettings']['alpn'] = tls['alpn']
+                  if tls.get('utls'):
+                      stream['tlsSettings']['fingerprint'] = tls['utls'].get('fingerprint', 'chrome')
+              return {'protocol': p, 'settings': settings, 'streamSettings': stream}
+          
+          def request(port=None):
+              args = ['curl', '--silent', '--show-error', '--max-time', '9', '--output', '/dev/null', '--write-out', '%{http_code}']
+              if port:
+                  args += ['--proxy', f'socks5h://127.0.0.1:{port}', '--noproxy', '']
+              else:
+                  args += ['--noproxy', '*']
+              return subprocess.run(args + [URL], capture_output=True, text=True, timeout=12)
+          
+          def probe(task):
+              index, cc, uri = task
+              source_kind = uri.split('://', 1)[0]
+              if source_kind not in ('ss', 'vless', 'vmess'):
+                  return cc, source_kind, 'not_covered'
+              parsed = parse_node_uri(uri)
+              if not parsed:
+                  return cc, source_kind, 'parse_error'
+              try:
+                  outbound = convert(parsed[0])
+              except NotImplementedError:
+                  return cc, source_kind, 'not_covered'
+              except (ValueError, KeyError, TypeError):
+                  return cc, source_kind, 'conversion_error'
+              port = 23000 + index
+              cfg = {'log': {'loglevel': 'error'}, 'inbounds': [{'listen':'127.0.0.1', 'port':port, 'protocol':'socks', 'settings':{'auth':'noauth'}}], 'outbounds':[outbound]}
+              with tempfile.TemporaryDirectory() as tmp:
+                  file = pathlib.Path(tmp) / 'config.json'
+                  file.write_text(json.dumps(cfg))
+                  with subprocess.Popen([XRAY, 'run', '-c', str(file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as core:
+                      try:
+                          for _ in range(50):
+                              if core.poll() is not None:
+                                  return cc, source_kind, 'core_rejected_config'
+                              try:
+                                  with socket.create_connection(('127.0.0.1', port), timeout=0.1):
+                                      break
+                              except OSError:
+                                  time.sleep(0.06)
+                          else:
+                              return cc, source_kind, 'core_start_timeout'
+                          try:
+                              result = request(port)
+                          except subprocess.TimeoutExpired:
+                              return cc, source_kind, 'timeout'
+                          kind = {28:'timeout', 35:'tls_handshake_failed', 52:'empty_reply', 56:'connection_closed', 60:'tls_certificate_error', 97:'socks_connection_failed'}.get(result.returncode, f'curl_error_{result.returncode}')
+                          if not result.returncode:
+                              kind = 'pass' if result.stdout == '204' else 'http_' + result.stdout
+                          return cc, source_kind, kind
+                      finally:
+                          if core.poll() is None:
+                              core.kill()
+          
+          control = request()
+          print(f'DIRECT control: curl={control.returncode}, HTTP={control.stdout}', flush=True)
+          if control.returncode or control.stdout != '204':
+              raise SystemExit('Direct control failed; results would not be interpretable')
+          rows = []
+          for cc in ('US', 'JP', 'KR'):
+              payload = pathlib.Path(f'output/by-country/{cc}.txt').read_bytes()
+              rows.extend((cc, uri) for uri in base64.b64decode(payload, validate=True).decode().splitlines() if uri.strip())
+          print(f'Checking {len(rows)} published entries', flush=True)
+          totals = collections.defaultdict(collections.Counter)
+          by_protocol = collections.defaultdict(collections.Counter)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+              for cc, protocol, status in pool.map(probe, [(i, *row) for i, row in enumerate(rows)]):
+                  totals[cc][status] += 1
+                  by_protocol[cc, protocol][status] += 1
+          for cc in ('US', 'JP', 'KR'):
+              print('COUNTRY', cc, json.dumps(totals[cc], sort_keys=True), flush=True)
+          for (cc, protocol), counts in sorted(by_protocol.items()):
+              print('PROTOCOL', cc, protocol, json.dumps(counts, sort_keys=True), flush=True)
+          PY
