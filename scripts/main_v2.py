@@ -69,6 +69,7 @@ SOURCE_URLS = [
 
 OUTPUT_DIR = "output"
 COUNTRY_DIR = os.path.join(OUTPUT_DIR, "by-country")
+PUBLISHED_COUNTRIES = ("US", "JP", "KR")
 RESIDENTIAL_COUNTRY_DIR = os.path.join(OUTPUT_DIR, "residential-by-country")
 
 SINGBOX_VERSION = "v1.14.0"
@@ -2190,7 +2191,7 @@ def make_node_name(item, idx, force_residential=False):
     return f"{flag} {cname} {idx:02d}{tag}{risk_tag} - xiaohe"
 
 
-def export_all(unique_nodes, residential, non_residential):
+def export_all(unique_nodes, residential):
     ensure_directories()
 
     def build_group(nodes_list, force_res=False):
@@ -2200,7 +2201,10 @@ def export_all(unique_nodes, residential, non_residential):
             ob = item["outbound"]
             if not ob:
                 continue
-            links.append(outbound_to_v2ray_link(ob, name))
+            tls = ob.get("tls") or {}
+            # An unencrypted VLESS outbound can stop an entire v2rayN test batch.
+            if ob["type"] != "vless" or tls.get("enabled") or tls.get("reality"):
+                links.append(outbound_to_v2ray_link(ob, name))
             cp = outbound_to_clash(ob, name)
             if cp:
                 proxies.append(cp)
@@ -2227,12 +2231,12 @@ def export_all(unique_nodes, residential, non_residential):
             if os.path.exists(p):
                 os.remove(p)
 
-    # 3) 按国家 - 普通区
+    # 3) 每个国家合并普通与家宽节点，按固定地址发布
     shutil.rmtree(COUNTRY_DIR, ignore_errors=True)
     os.makedirs(COUNTRY_DIR, exist_ok=True)
-    by_cc = {}
-    for n in non_residential:
-        by_cc.setdefault(n["country"], []).append(n)
+    by_cc = {cc: [] for cc in PUBLISHED_COUNTRIES}
+    for n in unique_nodes:
+        by_cc[n["country"]].append(n)
     for cc, lst in by_cc.items():
         l, p, s = build_group(lst)
         with open(os.path.join(COUNTRY_DIR, f"{cc}.txt"), "w", encoding="utf-8") as f:
@@ -2254,7 +2258,6 @@ def export_all(unique_nodes, residential, non_residential):
         export_singbox_json(s, os.path.join(RESIDENTIAL_COUNTRY_DIR, f"singbox-{cc}.json"))
 
     print(f"[*] 导出完毕: 全量 {len(all_links)} | 家宽 {len(res_links)}")
-    return len(all_links), len(res_links)
 
 
 def export_clash_yaml(clash_proxies, filepath):
@@ -2296,163 +2299,37 @@ def export_singbox_json(sb_nodes, filepath):
 # README 生成
 # ═══════════════════════════════════════════N═══════════════════════
 
-def update_readme(total_count, res_count):
+def update_readme():
     repo_name = os.environ.get("GITHUB_REPOSITORY", "hezhanleiok/freesub").strip()
-    cache_bust = ""
-    # 私有化部署 Worker 脚本里的仓库参数 (默认值兜底)
-    try:
-        owner, repo = repo_name.split("/", 1)
-    except ValueError:
-        owner, repo = "hezhanleiok", "freesub"
+    raw_base = f"https://raw.githubusercontent.com/{repo_name}/main/output/by-country"
+    cdn_base = f"https://cdn.jsdelivr.net/gh/{repo_name}@main/output/by-country"
+    rows = []
+    for cc in PUBLISHED_COUNTRIES:
+        with open(os.path.join(COUNTRY_DIR, f"{cc}.txt"), encoding="utf-8") as f:
+            v2ray_count = len(base64.b64decode(f.read()).splitlines())
 
-    def count_file(path):
-        if not os.path.exists(path):
-            return 0
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                c = f.read().strip()
-                if not c:
-                    return 0
-                decoded = base64.b64decode(c).decode("utf-8", errors="ignore")
-                return len([ln for ln in decoded.splitlines() if ln.strip()])
-        except Exception:
-            return 0
+        country = f"{get_country_flag(cc)} {COUNTRY_NAMES[cc]}"
+        v2ray = f"[Raw]({raw_base}/{cc}.txt) · [CDN]({cdn_base}/{cc}.txt)"
+        clash = f"[Raw]({raw_base}/clash-{cc}.yaml)"
+        singbox = f"[Raw]({raw_base}/singbox-{cc}.json)"
+        rows.append(f"| {country} | {v2ray_count} | {v2ray} | {clash} | {singbox} |")
 
-    res_counts, normal_counts = {}, {}
-    for d, store in ((RESIDENTIAL_COUNTRY_DIR, res_counts), (COUNTRY_DIR, normal_counts)):
-        if os.path.exists(d):
-            for fn in os.listdir(d):
-                if fn.endswith(".txt"):
-                    cnt = count_file(os.path.join(d, fn))
-                    if cnt > 0:
-                        store[fn[:-4]] = cnt
-
-    def table_rows(counts, sub):
-        rows = []
-        for cc in sorted(counts, key=lambda x: counts[x], reverse=True):
-            flag = get_country_flag(cc)
-            name = COUNTRY_NAMES.get(cc, cc)
-            cnt = counts[cc]
-            v2 = f"[CDN 直链](https://cdn.jsdelivr.net/gh/{repo_name}@main/output/{sub}/{cc}.txt) · [Raw 直链](https://raw.githubusercontent.com/{repo_name}/main/output/{sub}/{cc}.txt)"
-            cl = f"[CDN 直链](https://cdn.jsdelivr.net/gh/{repo_name}@main/output/{sub}/clash-{cc}.yaml) · [Raw 直链](https://raw.githubusercontent.com/{repo_name}/main/output/{sub}/clash-{cc}.yaml)"
-            sb = f"[CDN 直链](https://cdn.jsdelivr.net/gh/{repo_name}@main/output/{sub}/singbox-{cc}.json) · [Raw 直链](https://raw.githubusercontent.com/{repo_name}/main/output/{sub}/singbox-{cc}.json)"
-            rows.append(f"| {flag} {name} | {cnt} | {v2} | {cl} | {sb} |")
-        return "\n".join(rows) if rows else "| 暂无可用节点 | 0 | - | - | - |"
-
-    res_table = table_rows(res_counts, "residential-by-country")
-    normal_table = table_rows(normal_counts, "by-country")
-
-    readme = f"""# 🚀 免费节点自动测活订阅池 (含真实家宽/住宅IP甄选)
-
-> 👤 **定制规范命名**: 所有订阅节点均重命名为 `国旗 地区 序号 (家宽) - xiaohe`
-> ⚡ **真实可用保障**: 所有节点由 `sing-box v{SINGBOX_VERSION}` 内核建立实际代理隧道, 完成真实 HTTPS 双向传输握手 + 出口 IP 穿透验证 + Cloudflare 限速下载断流检测 + TLS 证书校验 (MITM 劫持识别), 拒绝虚假通畅、断流节点与高危劫持节点。
-> 🛡️ **全协议支持**: VLESS (Reality/Vision) · VMESS · Trojan · Shadowsocks · Hysteria2 · TUIC · AnyTLS
-
----
-
-## 📌 全部节点总订阅链接
-
-| 客户端 / 格式类型 | 节点总数 | 免翻 CDN 订阅直链 (国内直连) | 官方原生 Raw 直链 (开启代理) |
-| :--- | :---: | :--- | :--- |
-| 🚀 **Clash (YAML 格式)** | `{total_count}` | [免翻 CDN 直链](https://cdn.jsdelivr.net/gh/{repo_name}@main/output/clash.yaml) | [官方 Raw 直链](https://raw.githubusercontent.com/{repo_name}/main/output/clash.yaml) |
-| ⚡ **V2RayN (Base64 格式)** | `{total_count}` | [免翻 CDN 直链](https://cdn.jsdelivr.net/gh/{repo_name}@main/output/v2ray.txt) | [官方 Raw 直链](https://raw.githubusercontent.com/{repo_name}/main/output/v2ray.txt) |
-| 📦 **sing-box (JSON 格式)** | `{total_count}` | [免翻 CDN 直链](https://cdn.jsdelivr.net/gh/{repo_name}@main/output/singbox.json) | [官方 Raw 直链](https://raw.githubusercontent.com/{repo_name}/main/output/singbox.json) |
-
----
-
-## 🏠 按照家宽分类节点订阅 (住宅 IP 专区)
-
-> 家宽判定六重信号: ① ip-api.com `hosting` 字段 ② `mobile` 移动网络字段 ③ Cloudflare/主流 CDN Anycast 网段比对 ④ MaxMind GeoLite2 ASN 白/黑名单 (覆盖 60+ 国家主流民用运营商) ⑤ rDNS/ISP 名称特征 ⑥ Scamalytics 风控评分复核 (fraud ≥75 降级、≥90 剔除)。排除所有云主机/数据中心/CDN 任播, 保留真实民用宽带与移动网络。
-
-| 家宽地区 | 节点数 | V2RayN 专属订阅 | Clash 专属订阅 | sing-box 专属订阅 |
-| :--- | :---: | :---: | :---: | :---: |
-{res_table}
-
----
-
-## 🗺️ 按照国家分类节点订阅 (非家宽/数据中心节点)
-
-| 地区/国家 | 节点数 | V2RayN 专属订阅 | Clash 专属订阅 | sing-box 专属订阅 |
-| :--- | :---: | :---: | :---: | :---: |
-{normal_table}
-
----
-
-## 🔒 私有仓库（Private）无感免翻订阅方案 (基于 Cloudflare Workers)
-
-> 如果你希望将本 GitHub 仓库设置为 **Private (私有仓库)** 保护节点资产，外部客户端无法直接拉取原生 Raw 或公共 CDN 链接，可以通过以下 Cloudflare Worker 搭建轻量级私密网关反代：
-
-### 1. 获取 GitHub 永久个人令牌 (PAT)
-1. 进入 GitHub -> **Settings** -> **Developer Settings** -> **Personal access tokens (classic)**。
-2. 点击 **Generate new token (classic)**，勾选 `repo` 权限，有效期设为 `No expiration`（永不过期）。
-3. 复制保存生成的以 `ghp_` 开头的 Token。
-
-### 2. 部署 Cloudflare Worker
-登录 Cloudflare Dashboard，创建一个新的 Worker，复制以下脚本粘贴并部署（把 `OWNER`/`REPO`/`GITHUB_TOKEN` 改成你自己的）：
-
-```javascript
-export default {{
-  async fetch(request) {{
-    const GITHUB_TOKEN = "ghp_你的GitHub永久访问令牌";
-    const OWNER = "{owner}";
-    const REPO = "{repo}";
-    const BRANCH = "main";
-
-    const url = new URL(request.url);
-    const filePath = "output" + url.pathname;
-    const ghUrl = "https://raw.githubusercontent.com/" + OWNER + "/" + REPO + "/" + BRANCH + "/" + filePath;
-
-    const res = await fetch(ghUrl, {{
-      headers: {{
-        "Authorization": "token " + GITHUB_TOKEN,
-        "User-Agent": "Cloudflare-Worker"
-      }}
-    }});
-
-    if (!res.ok) {{
-      return new Response("Not Found", {{ status: 404 }});
-    }}
-
-    return new Response(await res.text(), {{
-      headers: {{
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-cache"
-      }}
-    }});
-  }}
-}}
-```
-
-### 3. 私有订阅链接映射方式
-部署后 Worker 会分配一个专属域名（例如 `my-sub.yourname.workers.dev`），你的客户端可以直接无感订阅：
-* **总 V2RayN 订阅**: `https://你的域名.workers.dev/v2ray.txt`
-* **总 Clash 订阅**: `https://你的域名.workers.dev/clash.yaml`
-* **总 sing-box 订阅**: `https://你的域名.workers.dev/singbox.json`
-* **台湾家宽 V2RayN**: `https://你的域名.workers.dev/residential-by-country/TW.txt`
-* **香港家宽 Clash**: `https://你的域名.workers.dev/residential-by-country/clash-HK.yaml`
-* **日本家宽 sing-box**: `https://你的域名.workers.dev/residential-by-country/singbox-JP.json`
-
----
-
-## ⭐ 项目热度
-
-[![Star History Chart](https://api.star-history.com/svg?repos={repo_name}&type=Date)](https://star-history.com/#{repo_name}&Date)
-
----
-
-## 🛠️ 项目使用说明
-1. **自动更新机制**：GitHub Actions 每 6 小时全自动运行并刷新上述全部订阅与数据。
-2. **测活标准**：节点必须通过 ① 端口预检 ② sing-box 实际隧道 3 个 generate_204 探测 ③ 真实出口 IP 穿透获取 ④ Cloudflare 5MB 限时下载 (吞吐 ≥ 70KB/s) ⑤ TLS 证书校验非 MITM, 方可入库。
-3. **多客户端兼容**：Clash / v2rayN / sing-box 全格式订阅。
-"""
+    readme = "\n".join([
+        "# 美国、日本、韩国节点订阅",
+        "",
+        "| 国家 | v2rayN 节点数 | v2rayN | Clash | sing-box |",
+        "| --- | ---: | --- | --- | --- |",
+        *rows,
+        "",
+        "各国家订阅合并当前筛选出的普通节点和家宽节点。v2rayN 订阅会跳过未启用 TLS 或 REALITY 的 VLESS 节点。",
+        "",
+        f"刷新订阅时，在 [Update Subscriptions](https://github.com/{repo_name}/actions/workflows/update.yml) "
+        "手动运行 main 分支。运行成功后，在客户端重新拉取原订阅地址。",
+        "",
+    ])
     with open(os.path.join(BASEDIR, "README.md"), "w", encoding="utf-8") as f:
         f.write(readme)
-    print(f"[+] README.md 更新完毕: 总节点 {total_count}, 家宽 {res_count}")
 
-
-# ═══════════════════════════════════════════N═══════════════════════
-# 主流程
-# ═══════════════════════════════════════════N═══════════════════════
 
 def main():
     t_start = time.time()
@@ -2567,12 +2444,14 @@ def main():
     if not test_results:
         print("[!] 全部节点测活失败 — 保留上次 output, 不覆盖订阅文件")
         return
-    unique_nodes, residential, non_residential = classify_and_export(test_results)
+    unique_nodes, residential, _ = classify_and_export(test_results)
     if not unique_nodes:
         print("[!] 分类后无存活节点 — 保留上次 output")
         return
-    total, res = export_all(unique_nodes, residential, non_residential)
-    update_readme(total, res)
+    unique_nodes = [node for node in unique_nodes if node["country"] in PUBLISHED_COUNTRIES]
+    residential = [node for node in residential if node["country"] in PUBLISHED_COUNTRIES]
+    export_all(unique_nodes, residential)
+    update_readme()
 
 
     # 统计报告
@@ -2582,7 +2461,7 @@ def main():
     by_type = {}
     for n in unique_nodes:
         by_type[n["net_type"]] = by_type.get(n["net_type"], 0) + 1
-    print(f"节点类型分布: {by_type}")
+    print(f"节点类型分布(出库): {by_type}")
     by_proto = {}
     for n in unique_nodes:
         by_proto[n["proto"]] = by_proto.get(n["proto"], 0) + 1
