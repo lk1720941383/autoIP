@@ -1,4 +1,4 @@
-name: Xray country connection check
+name: Korea proxy exit IP check
 on:
   workflow_dispatch:
   push:
@@ -20,10 +20,10 @@ jobs:
           unzip -q /tmp/xray-country.zip -d diagnostic-core
           chmod +x diagnostic-core/xray
           diagnostic-core/xray version
-      - name: Test published links individually
+      - name: Measure five Korean exit IPs
         run: |
           python3 - <<'PY'
-          import base64, collections, concurrent.futures, json, pathlib, socket, subprocess, sys, tempfile, time
+          import base64, collections, concurrent.futures, json, pathlib, socket, subprocess, sys, tempfile, time, ipaddress, re, urllib.parse
           sys.path.insert(0, 'scripts')
           from main_v2 import parse_node_uri
           
@@ -81,6 +81,40 @@ jobs:
                   args += ['--noproxy', '*']
               return subprocess.run(args + [URL], capture_output=True, text=True, timeout=12)
           
+          def fetch(url, port=None):
+              args = ['curl', '-fsS', '--max-time', '12']
+              if port is not None:
+                  args += ['--proxy', f'socks5h://127.0.0.1:{port}', '--noproxy', '']
+              else:
+                  args += ['--noproxy', '*']
+              result = subprocess.run(args + [url], capture_output=True, text=True, timeout=15)
+              return result.stdout if result.returncode == 0 else ''
+          
+          def fetch_json(url, port=None):
+              try:
+                  return json.loads(fetch(url, port))
+              except (ValueError, subprocess.TimeoutExpired):
+                  return {}
+          
+          def fingerprint(port):
+              geo = fetch_json('https://api.ip.sb/geoip', port)
+              try:
+                  trace = dict(line.split('=', 1) for line in fetch('https://www.cloudflare.com/cdn-cgi/trace', port).splitlines() if '=' in line)
+              except (ValueError, subprocess.TimeoutExpired):
+                  trace = {}
+              ips = {}
+              for value in (geo.get('ip'), trace.get('ip')):
+                  try:
+                      address = ipaddress.ip_address(value)
+                  except (ValueError, TypeError):
+                      continue
+                  if address.is_global and str(address) not in ips:
+                      fields = 'status,countryCode,regionName,city,as,asname,org,isp,hosting,proxy,mobile'
+                      data = fetch_json(f'http://ip-api.com/json/{address}?fields={fields}')
+                      ips[str(address)] = data if data.get('status') == 'success' else None
+              return {'ip_sb': {key: geo.get(key) for key in ('ip', 'country_code', 'city', 'asn', 'asn_organization', 'isp')},
+                      'cloudflare': {key: trace.get(key) for key in ('ip', 'loc', 'warp')}, 'ip_api': ips}
+          
           def probe(task):
               index, cc, uri = task
               source_kind = uri.split('://', 1)[0]
@@ -119,6 +153,8 @@ jobs:
                           kind = {28:'timeout', 35:'tls_handshake_failed', 52:'empty_reply', 56:'connection_closed', 60:'tls_certificate_error', 97:'socks_connection_failed'}.get(result.returncode, f'curl_error_{result.returncode}')
                           if not result.returncode:
                               kind = 'pass' if result.stdout == '204' else 'http_' + result.stdout
+                          data = fingerprint(port)
+                          print("EXIT", cc, source_kind, kind, json.dumps(data, ensure_ascii=True, sort_keys=True), flush=True)
                           return cc, source_kind, kind
                       finally:
                           if core.poll() is None:
@@ -128,19 +164,22 @@ jobs:
           print(f'DIRECT control: curl={control.returncode}, HTTP={control.stdout}', flush=True)
           if control.returncode or control.stdout != '204':
               raise SystemExit('Direct control failed; results would not be interpretable')
-          rows = []
-          for cc in ('US', 'JP', 'KR'):
-              payload = pathlib.Path(f'output/by-country/{cc}.txt').read_bytes()
-              rows.extend((cc, uri) for uri in base64.b64decode(payload, validate=True).decode().splitlines() if uri.strip())
-          print(f'Checking {len(rows)} published entries', flush=True)
-          totals = collections.defaultdict(collections.Counter)
-          by_protocol = collections.defaultdict(collections.Counter)
-          with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
-              for cc, protocol, status in pool.map(probe, [(i, *row) for i, row in enumerate(rows)]):
-                  totals[cc][status] += 1
-                  by_protocol[cc, protocol][status] += 1
-          for cc in ('US', 'JP', 'KR'):
-              print('COUNTRY', cc, json.dumps(totals[cc], sort_keys=True), flush=True)
-          for (cc, protocol), counts in sorted(by_protocol.items()):
-              print('PROTOCOL', cc, protocol, json.dumps(counts, sort_keys=True), flush=True)
+          targets = {'02', '03', '11', '12', '13'}
+          rows = {}
+          payload = pathlib.Path('output/by-country/KR.txt').read_bytes()
+          for uri in base64.b64decode(payload, validate=True).decode().splitlines():
+              if uri.startswith('vmess://'):
+                  label = json.loads(base64.b64decode(uri[8:]))['ps']
+              else:
+                  label = urllib.parse.unquote(urllib.parse.urlsplit(uri).fragment)
+              match = re.search(r'\(South Korea\) (\d+)\b', label)
+              if match and match[1] in targets:
+                  rows[match[1]] = uri
+          print('FOUND', sorted(rows), flush=True)
+          for index, name in enumerate(sorted(targets)):
+              if name not in rows:
+                  print('RESULT', name, 'missing', flush=True)
+                  continue
+              cc, protocol, status = probe((index, name, rows[name]))
+              print('RESULT', cc, protocol, status, flush=True)
           PY
